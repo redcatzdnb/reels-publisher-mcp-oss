@@ -1,0 +1,18 @@
+{
+  "name": "reels-publisher-mcp",
+  "version": "0.1.0-alpha",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node feed-tests/test.mjs && node --test feed-tests/stdio.test.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3"
+  },
+  "overrides": {
+    "@hono/node-server": "2.1.6"
+  }
+}

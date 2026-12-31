@@ -1,0 +1,86 @@
+import vm from 'node:vm';
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+const read=p=>fs.readFileSync(p,'utf8');
+const tools=p=>JSON.parse(vm.runInNewContext(read(p).split('function base64')[0]+';JSON.stringify(tools)'));
+const current=tools('chat-tools/dist/server/index.js');
+assert.equal(current.length,17);
+assert.deepEqual(current.slice(6),tools('feed-tests/baseline.txt'));
+const c=vm.createContext({config_:()=>'',ACCOUNT:'example_account',Utilities:{getUuid:crypto.randomUUID,formatDate:d=>d.toISOString()},withLock_:fn=>fn(),Date});
+for(const file of ['ChatBridge.gs','DrivePreparation.gs','ReelQueue.gs','Feed.gs'])vm.runInContext(read(file),c);
+const rows=[];
+c.ScriptApp={getProjectTriggers:()=>[{getHandlerFunction:()=>'tickFeedPosts'}]};
+c.store_=()=>({getProperty:()=>'yes'});
+Object.assign(c,{feedHash_:v=>crypto.createHash('sha256').update(JSON.stringify(v)).digest('hex'),
+feedAsset_:i=>({file:i.file,asset:{hash:i.file,size:1024}}),feedRows_:()=>({rows,save:j=>{if(!rows.includes(j))rows.push(j)}})});
+const test=(types)=>{
+ const a={kind:types.length===1?'photo':'carousel',captionMode:'numbered',items:types.map((type,n)=>({file:types.join('')+n,type,slideText:String(n)}))};
+ const d=c.feedPreview_(a);
+ assert.ok(d.caption.startsWith('1. 0'));
+ assert.equal(c.feedPreview_({...a,captionMode:'native'}).schedulable,false);
+ const args={...a,requestId:crypto.randomUUID(),revision:d.revision,approved:true,publishAt:'2099-01-01T11:00'};
+ const schedule=b=>c.feedDispatch_('instagram_schedule_post_from_drive',b);
+ assert.throws(()=>schedule({...args,caption:'changed'}));
+ const result=schedule(args);
+ assert.equal(result.jobId,schedule(args).jobId);
+ assert.throws(()=>schedule({...args,requestId:crypto.randomUUID()}));
+ const j=rows.at(-1);
+ assert.equal(j.due,'2099-01-01T11:00:00.000Z');
+ let done=false,count=0,posts=0;
+ const io={stage:()=>'',save:()=>{},create:p=>{if(p.children)assert.equal(p.children,types.map((_,n)=>n+1).join(','));return String(++count)},ready:()=>done,publish:()=>{posts++;return '123'},verify:id=>({id,username:'example_account',permalink:'https://www.instagram.com/p/test',timestamp:j.due,media_type:j.kind==='photo'?'IMAGE':'CAROUSEL_ALBUM',children:{data:types.map(media_type=>({media_type}))}})};
+ const tick=(offset=0)=>c.feedAdvance_(j,Date.parse(j.due)+offset,io);
+ tick(-1800001);assert.equal(count,0);tick(-1000);assert.equal(count,types.length);done=true;tick(-1);assert.equal(posts,0);
+ const lost={...j};assert.throws(()=>c.feedAdvance_(lost,Date.parse(j.due),{...io,publish(){throw Error('timeout')}}));
+ c.feedAdvance_(lost,Date.parse(j.due),io);assert.equal(posts,0);
+ tick();tick();assert.equal(posts,1);assert.equal(j.state,'VERIFIED');
+};
+for(const types of [['IMAGE'],['IMAGE','IMAGE'],['VIDEO','IMAGE'],['IMAGE','VIDEO'],['VIDEO','VIDEO'],Array(10).fill('IMAGE'),Array(20).fill('VIDEO')])test(types);
+for(const n of [0,1,21])assert.throws(()=>c.feedPreview_({kind:'carousel',items:Array(n).fill({type:'IMAGE',file:'a'})}));
+const job={id:'test',state:'QUEUED',revision:'old',items:[]};rows.push(job);
+const change={jobId:'test',revision:'old',approved:true,publishAt:'2099-01-01T12:00'};
+const out=c.feedDispatch_('instagram_reschedule_post',change);
+assert.throws(()=>c.feedDispatch_('instagram_cancel_post',change));
+assert.equal(c.feedDispatch_('instagram_cancel_post',{...change,revision:out.revision}).state,'CANCELLED');
+console.log('PASS 11 unchanged contracts, 6 added, 7 simulated publication flows, limits, retries, lost response, move/cancel');
+const worker=(await import('data:text/javascript;base64,'+Buffer.from(read('chat-tools/dist/server/index.js')).toString('base64'))).default;
+const rpc=async(method,params)=> (await worker.fetch(new Request('https://local.invalid/mcp',{method:'POST',headers:{authorization:'Bearer test-fixture'},body:JSON.stringify({id:1,jsonrpc:'2.0',method,params})}),{MCP_ACCESS_TOKEN:'test-fixture'})).json();
+assert.deepEqual((await rpc('tools/list')).result.tools,current);
+for(const {name} of current.slice(0,6)){
+ const result=await rpc('tools/call',{name,arguments:{}});
+ assert.equal(result.result.isError,true);
+ assert.match(result.result.content[0].text,/not configured/);
+}
+assert.equal((await rpc('tools/call',{name:'unavailable'})).error.code,-32601);
+console.log('PASS MCP discovery and 6 routes fail closed without bridge credentials');
+vm.runInContext(read('Render.gs'),c);
+const folder=new Map(),props=new Map();
+c.DriveApp={getFolderById:()=>({getFilesByName:name=>{
+ let f=folder.get(name);
+ return {hasNext:()=>!!f,next:()=>{const copy=f;f=null;return copy}};
+}})};
+c.store_=()=>({getKeys:()=>[...props.keys()],getProperty:k=>props.get(k),setProperty:(k,v)=>props.set(k,v)});
+let modified=1;
+c.reelDriveFile_=id=>({size:100,file:{getId:()=>id,getLastUpdated:()=>modified}});
+c.Utilities.base64Encode=()=> 'jpeg';
+const input={ratio:'4:5',kind:'carousel',items:[{file:'source1',type:'IMAGE',fit:'fit'},{file:'source2',type:'VIDEO',zoom:1.3,x:0.1}]};
+const preview=()=>c.feedDispatch_('instagram_preview_post_from_drive',input);
+assert.equal(preview().state,'RENDERING');
+assert.equal(preview().schedulable,false);
+assert.equal(props.size,2);
+for(const [p,str] of props){
+ const key=p.slice(8),spec=JSON.parse(str).spec;
+ assert.equal(c.feedHash_(spec),key);
+ folder.set(key+(spec.type==='IMAGE'?'.jpg':'.mp4'),{getId:()=>key});
+ folder.set(key+'.preview.jpg',{getSize:()=>10,getMimeType:()=>'image/jpeg',getBlob:()=>({getBytes:()=>[]})});
+}
+const ready=preview();assert.equal(ready.images.length,2);
+const request={...input,revision:ready.revision,requestId:'render-test',approved:true,publishAt:'2099-01-01T01:00'};
+const scheduleRendered=()=>c.feedDispatch_('instagram_schedule_post_from_drive',request);
+assert.equal(scheduleRendered().state,'QUEUED');
+assert.equal(rows.at(-1).items[0].file,ready.items[0].file);
+assert.ok(!rows.at(-1).images);
+modified++;assert.throws(scheduleRendered);
+assert.equal(preview().schedulable,false);
+assert.throws(()=>c.feedPreview_({...input,ratio:'bad'},true));
+console.log('PASS render handoff, dedup, ordering, approval, revision mismatch, outdated source');
